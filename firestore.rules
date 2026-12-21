@@ -1,0 +1,54 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function userPath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function isActive() {
+      return signedIn() && exists(userPath()) && get(userPath()).data.status == 'active';
+    }
+    function role() { return get(userPath()).data.role; }
+    function isAdmin() { return isActive() && role() == 'admin'; }
+    function canEdit() { return isActive() && role() in ['admin', 'manager', 'contributor']; }
+
+    // Un compte par personne : status, role et initiales ne se choisissent pas soi-même.
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+
+      // Demande d'accès : toujours "pending", sans rôle.
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['status', 'requestedInitials', 'createdAt'])
+        && request.resource.data.status == 'pending'
+        && request.resource.data.requestedInitials is string
+        && request.resource.data.requestedInitials.size() <= 6;
+
+      // Un utilisateur en attente peut corriger ses initiales demandées, rien d'autre.
+      // Un admin gère tout, sauf se retirer lui-même son rôle ou son statut.
+      allow update: if
+        (signedIn() && request.auth.uid == uid
+          && resource.data.status == 'pending'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requestedInitials'])
+          && request.resource.data.requestedInitials is string
+          && request.resource.data.requestedInitials.size() <= 6)
+        || (isAdmin()
+          && (request.auth.uid != uid
+              || (request.resource.data.role == 'admin' && request.resource.data.status == 'active')));
+
+      allow delete: if isAdmin() && request.auth.uid != uid;
+    }
+
+    // Données de l'application (modèle actuel : un seul document).
+    // NB : tant que tout est dans ce document, la règle ne peut pas restreindre un contributeur
+    // à "ses" tâches ; cette limite n'est appliquée que dans l'interface. Elle sera appliquée côté
+    // serveur avec le découpage des données (PR suivante).
+    match /data/appState {
+      allow read: if isActive();
+      allow write: if canEdit();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
