@@ -506,7 +506,14 @@
       messagingSenderId: "538286716668",
       appId: "1:538286716668:web:b86f8d5f606c78494f4979"
     },
-    test: null
+    test: {
+      apiKey: "AIzaSyAL-kuksauZ3s9oBug0wtbcvPkQzmcfHfQ",
+      authDomain: "gestion-foi-test.firebaseapp.com",
+      projectId: "gestion-foi-test",
+      storageBucket: "gestion-foi-test.firebasestorage.app",
+      messagingSenderId: "107845747149",
+      appId: "1:107845747149:web:2a3fbeb534fd131fe2c484"
+    }
   };
   const ENV = new URLSearchParams(location.search).get("env") === "test" ? "test" : "prod";
   const firebaseConfig = FIREBASE_CONFIGS[ENV];
