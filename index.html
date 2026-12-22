@@ -565,13 +565,9 @@ function myRole() { return state.me?.role || null; }
 function isAdminMode() { return myRole() === "admin"; } // conservé pour le code existant : suppression en session active = admin
 function canManage() { return ["admin", "manager"].includes(myRole()); }
 function canContribute() { return ["admin", "manager", "contributor"].includes(myRole()); }
-// Un contributeur ne peut modifier que les tâches dont il est responsable (ses initiales).
-function canEditTask(task) {
-  if (canManage()) return true;
-  if (myRole() !== "contributor") return false;
-  const mine = (state.me?.initials || "").trim().toUpperCase();
-  return !!mine && String(task?.resp || "").trim().toUpperCase() === mine;
-}
+// Un contributeur peut changer le statut et les remarques de TOUTES les tâches (il peut reprendre ou aider),
+// mais pas leur structure (titre, responsable, dates) : ces boutons sont réservés aux responsables.
+function canEditTask() { return canContribute(); }
 function applyRoleUI() {
   const r = myRole();
   if (r) document.body.dataset.role = r; else delete document.body.dataset.role;
@@ -1072,7 +1068,7 @@ const showClone = isCurrentFormationTemplate();
     if (!b || !b.tasks) return;
     const t = b.tasks.find(x => x.id === taskId);
     if (!t) return;
-    if (!canEditTask(t)) { alert("Tu ne peux modifier que les tâches dont tu es responsable."); return; }
+    if (!canEditTask(t)) { alert("Ton rôle ne permet pas de modifier cette tâche."); return; }
 
     t.remarque = t.remarqueDraft ?? t.remarque ?? "";
     t.remarqueDirty = false;
@@ -1090,7 +1086,7 @@ const showClone = isCurrentFormationTemplate();
     if (!b) return;
     const t = (b.tasks || []).find(x => x.id === taskId);
     if (!t) return;
-    if (!canEditTask(t)) { alert("Tu ne peux modifier que les tâches dont tu es responsable."); return; }
+    if (!canEditTask(t)) { alert("Ton rôle ne permet pas de modifier cette tâche."); return; }
 
     if (value === "auto") t.status = "";
     else if (value === "progress") t.status = "progress";

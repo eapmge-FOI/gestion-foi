@@ -39,9 +39,9 @@ service cloud.firestore {
     }
 
     // Données de l'application (modèle actuel : un seul document).
-    // NB : tant que tout est dans ce document, la règle ne peut pas restreindre un contributeur
-    // à "ses" tâches ; cette limite n'est appliquée que dans l'interface. Elle sera appliquée côté
-    // serveur avec le découpage des données (PR suivante).
+    // NB : tant que tout est dans ce document, la règle ne peut pas empêcher un contributeur de modifier
+    // autre chose que le statut et les remarques (structure, responsables, dates) : cette limite n'est
+    // appliquée que dans l'interface. Elle sera appliquée côté serveur avec le découpage des données.
     match /data/appState {
       allow read: if isActive();
       allow write: if canEdit();

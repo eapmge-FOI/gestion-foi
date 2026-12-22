@@ -12,7 +12,7 @@ Un administrateur l'approuve depuis ⚙️ → *Utilisateurs et accès* en véri
 |---|---|
 | Admin | tout, y compris gérer les accès, importer, supprimer dans les sessions actives |
 | Responsable | créer/modifier modules, blocs, tâches, sessions, modèles |
-| Contributeur | changer le statut et les remarques de **ses** tâches (selon ses initiales) |
+| Contributeur | changer le statut et les remarques de **toutes** les tâches (pour reprendre ou aider), sans toucher à leur structure |
 | Lecteur | consulter uniquement |
 
 Aucun nom ni e-mail n'est stocké dans l'application, uniquement des initiales.
