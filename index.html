@@ -211,6 +211,10 @@
     .cal-more{font-size:.7rem;opacity:.7;margin-top:2px;}
     .cal-detail{background:var(--bg2);border:1px solid var(--bg3);border-radius:8px;padding:10px;margin-bottom:8px;cursor:pointer;}
     .cal-detail:hover{border-color:var(--primary);}
+    .cmt-box{margin-top:14px;border-top:1px solid rgba(255,255,255,.1);padding-top:10px;}
+    .cmt{background:rgba(0,0,0,.22);border-radius:8px;padding:8px 10px;margin-top:6px;}
+    .cmt-head{display:flex;justify-content:space-between;gap:10px;font-size:.78rem;}
+    .cmt-text{white-space:pre-wrap;margin-top:4px;font-size:.88rem;}
   </style>
 </head>
 
@@ -932,7 +936,7 @@ function stamp(task, who) { if (who?.initials) { task.by = who.initials; task.at
   const FIELD_LABELS = { name: "nom", date: "date", start: "début", end: "fin", type: "type", resp: "responsable", r1: "resp. 1", r2: "resp. 2",
     status: "statut", title: "titre", desc: "instruction", remarque: "remarque", sVal: "début (valeur)", sUnit: "début (unité)", eVal: "fin (valeur)",
     eUnit: "fin (unité)", isTemplate: "modèle" };
-  const DIFF_IGNORED = new Set(["id", "moduleId", "formationId", "by", "at", "tasks", "remarqueDraft", "remarqueDirty"]);
+  const DIFF_IGNORED = new Set(["id", "moduleId", "formationId", "by", "at", "tasks", "comments", "remarqueDraft", "remarqueDirty"]);
   const STATUS_LBL = { "": "Pas commencé", progress: "En cours", done: "Terminé" };
   function shortVal(v, k) {
     if (k === "status") return STATUS_LBL[v] ?? String(v);
@@ -983,7 +987,13 @@ function stamp(task, who) { if (who?.initials) { task.by = who.initials; task.at
         const tpath = `${path} › ${ch.after.name || "?"}`;
         for (const [id, t] of aT) {
           if (!bT.has(id)) out.push(E("create", "task", t.title, tpath));
-          else { const d = fieldDiffs(bT.get(id), t); if (d.length) out.push(E("update", "task", t.title, tpath, d)); }
+          else {
+            const d = fieldDiffs(bT.get(id), t); if (d.length) out.push(E("update", "task", t.title, tpath, d));
+            const bc = new Map((bT.get(id).comments || []).map(c => [c.id, c])), ac = new Map((t.comments || []).map(c => [c.id, c]));
+            const ex = c => `${c.by || "—"} : ${shortVal(c.text)}`;
+            for (const [cid, c] of ac) if (!bc.has(cid)) out.push(E("create", "comment", t.title, tpath, [ex(c)]));
+            for (const [cid, c] of bc) if (!ac.has(cid)) out.push(E("delete", "comment", t.title, tpath, [ex(c)]));
+          }
         }
         for (const [id, t] of bT) if (!aT.has(id)) out.push(E("delete", "task", t.title, tpath));
       }
@@ -1001,6 +1011,24 @@ function stamp(task, who) { if (who?.initials) { task.by = who.initials; task.at
   }
 
   // ---- Écriture : fusion par champ (et par tâche dans un bloc) pour ne pas écraser le travail des autres ----
+  function mergeComments(before, after, cur) {
+    const bIds = new Set((before || []).map(c => c.id)), aIds = new Set((after || []).map(c => c.id));
+    const out = (cur || []).filter(c => !(bIds.has(c.id) && !aIds.has(c.id)));      // supprimés chez nous
+    const have = new Set(out.map(c => c.id));
+    (after || []).forEach(c => { if (!bIds.has(c.id) && !have.has(c.id)) out.push(c); }); // ajoutés chez nous
+    return out.sort((x, y) => String(x.at || "").localeCompare(String(y.at || "")));
+  }
+  // Fusion d'une tâche modifiée des deux côtés : champ par champ ; les commentaires sont fusionnés un par un.
+  function mergeTask(before, after, cur) {
+    const out = clone(cur);
+    for (const k of new Set([...Object.keys(before || {}), ...Object.keys(after)])) {
+      if (k === "comments") continue;
+      if (stable(before?.[k]) !== stable(after[k])) { if (k in after) out[k] = after[k]; else delete out[k]; }
+    }
+    const cm = mergeComments(before?.comments, after.comments, cur.comments);
+    if (cm.length) out.comments = cm; else delete out.comments;
+    return out;
+  }
   function mergeEntity(col, before, after, cur) {
     const out = clone(cur);
     for (const k of new Set([...Object.keys(before || {}), ...Object.keys(after)])) {
@@ -1014,7 +1042,7 @@ function stamp(task, who) { if (who?.initials) { task.by = who.initials; task.at
       for (const t of (after.tasks || [])) {
         const b = bT.get(t.id);
         if (b && stable(b) === stable(t)) continue;      // pas touchée chez nous : on garde la version du serveur
-        if (idx.has(t.id)) tasks[idx.get(t.id)] = t; else { idx.set(t.id, tasks.length); tasks.push(t); }
+        if (idx.has(t.id)) tasks[idx.get(t.id)] = mergeTask(b, t, tasks[idx.get(t.id)]); else { idx.set(t.id, tasks.length); tasks.push(t); }
       }
       out.tasks = tasks;
     }
@@ -1379,6 +1407,65 @@ const showClone = isCurrentFormationTemplate();
     refreshUI();
   };
 
+  // ------------------ COMMENTAIRES (fil par tâche, ajout seulement) ------------------
+  const commentDrafts = new Map(); // texte en cours de saisie : jamais enregistré tant qu'il n'est pas publié
+  function commentsHtml(t) {
+    const list = Array.isArray(t.comments) ? t.comments : [];
+    const tid = escapeHtml(t.id);
+    return `
+      <div class="cmt-box" onclick="event.stopPropagation()">
+        <strong>Commentaires (${list.length})</strong>
+        ${list.map(c => `
+          <div class="cmt">
+            <div class="cmt-head">
+              <span><b>${escapeHtml(c.by || "—")}</b> <span class="muted">${escapeHtml(fmtStamp(c.at))}</span></span>
+              <button class="btn-icon" style="padding:2px 6px" title="Supprimer" onclick="event.stopPropagation(); deleteTaskComment('${escId(t.id)}','${escId(c.id)}')">🗑️</button>
+            </div>
+            <div class="cmt-text">${escapeHtml(c.text)}</div>
+          </div>`).join("")}
+        <textarea id="cmt-in-${tid}" maxlength="2000" style="height:60px; margin-top:8px" placeholder="Ajouter un commentaire…"
+          oninput="commentDraftChanged('${escId(t.id)}', this.value)">${escapeHtml(commentDrafts.get(String(t.id)) || "")}</textarea>
+        <div style="text-align:right"><button class="btn" style="padding:6px 10px; font-size:.8rem" onclick="addTaskComment('${escId(t.id)}')">Publier</button></div>
+      </div>`;
+  }
+  window.commentDraftChanged = (taskId, v) => { commentDrafts.set(String(taskId), v); };
+  function currentBlocTask(taskId) {
+    const b = state.blocs.find(x => x.id === state.currentBlocId);
+    return { b, t: b ? (b.tasks || []).find(x => x.id === taskId) : null };
+  }
+  window.addTaskComment = async (taskId) => {
+    const { t } = currentBlocTask(taskId);
+    if (!t) return;
+    const text = (commentDrafts.get(String(taskId)) || "").trim();
+    if (!text) return;
+    const who = await requireWho("member", "Commenter une tâche");
+    if (!who) return;
+    const { t: t2 } = currentBlocTask(taskId); // l'écran a pu être rafraîchi pendant la question
+    if (!t2) return;
+    t2.comments = [...(t2.comments || []), { id: generateId(), by: who.initials || "", at: new Date().toISOString(), text: text.slice(0, 2000) }];
+    commentDrafts.delete(String(taskId));
+    state.openTaskIds.add(String(taskId));
+    await push();
+    refreshUI();
+  };
+  window.deleteTaskComment = async (taskId, commentId) => {
+    const { t } = currentBlocTask(taskId);
+    const c0 = t && (t.comments || []).find(c => c.id === commentId);
+    if (!c0) return;
+    const who = await requireWho("member", "Supprimer un commentaire");
+    if (!who) return;
+    if (!who.legacy && who.role !== "admin" && c0.by !== who.initials) {
+      alert("Seul l'auteur du commentaire ou un admin peut le supprimer."); return;
+    }
+    if (!confirm("Supprimer ce commentaire ?")) return;
+    const { t: t2 } = currentBlocTask(taskId);
+    if (!t2) return;
+    t2.comments = (t2.comments || []).filter(c => c.id !== commentId);
+    if (!t2.comments.length) delete t2.comments;
+    await push();
+    refreshUI();
+  };
+
   // ------------------ STATUS (3 checkboxes, never all unchecked) ------------------
   async function setStatusRadio(taskId, value) {
     const b = state.blocs.find(x => x.id === state.currentBlocId);
@@ -1462,7 +1549,7 @@ const showClone = isCurrentFormationTemplate();
 
             <div>
               <div style="font-size: 1.05rem">${escapeHtml(t.title)}</div>
-              <div style="font-size: 0.8rem; opacity: 0.9">Resp: ${escapeHtml(t.resp || "—")}</div>
+              <div style="font-size: 0.8rem; opacity: 0.9">Resp: ${escapeHtml(t.resp || "—")}${(t.comments || []).length ? ` · 💬 ${(t.comments || []).length}` : ""}</div>
               <div class="task-actions">
                 <button class="btn-icon" onclick="event.stopPropagation(); editTask('${escId(t.id)}')">✏️</button>
               </div>
@@ -1544,6 +1631,8 @@ const showClone = isCurrentFormationTemplate();
                 </div>
               </div>
             </div>
+
+            ${commentsHtml(t)}
 
             ${allowDelete ? `
               <div style="margin-top:10px; text-align:right">
@@ -2193,7 +2282,8 @@ window.deleteForm = async (id) => {
           status: "",
           remarque: "",
           remarqueDraft: "",
-          remarqueDirty: false
+          remarqueDirty: false,
+          comments: undefined
         }));
         state.blocs.push({ ...b, id: newBlocId, moduleId: newMId, date: "", tasks: newTasks });
       });
@@ -2219,7 +2309,7 @@ window.deleteForm = async (id) => {
     const blocs = state.blocs.filter(b => b.moduleId === moduleId);
     blocs.forEach(b => {
       const newBId = generateId();
-      const newTasks = (b.tasks || []).map(t => ({ ...t, id: generateId() }));
+      const newTasks = (b.tasks || []).map(t => ({ ...t, id: generateId(), comments: undefined }));
       state.blocs.push({ ...b, id: newBId, moduleId: newMId, name: (b.name || "Bloc") + " (copie)", tasks: newTasks });
     });
 
@@ -2237,7 +2327,7 @@ window.deleteForm = async (id) => {
     if (!newName) return;
 
     const newBId = generateId();
-    const newTasks = (b.tasks || []).map(t => ({ ...t, id: generateId() }));
+    const newTasks = (b.tasks || []).map(t => ({ ...t, id: generateId(), comments: undefined }));
     state.blocs.push({ ...b, id: newBId, name: newName, tasks: newTasks });
 
     push();
