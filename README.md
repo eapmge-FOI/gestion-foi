@@ -47,3 +47,10 @@ Les données ne sont plus dans un seul document : chaque formation, module et bl
   continuerait d'écrire dans l'ancien document, et ces modifications ne seraient pas reprises.
 - **Règles Firestore** : la règle `match /{document=**}` du modèle ci-dessus couvre déjà les nouvelles collections.
   Rien à changer.
+
+## Calendrier
+
+Bouton 📅 de l'écran principal. Vue année (12 mois) ou vue mois. Deux types de repères : la date d'un bloc (carré bleu)
+et l'échéance d'une tâche (pastille, couleur = état, comme dans le reste de l'outil). Clic sur un jour : détail en dessous ;
+clic sur une tâche : navigation vers son bloc. Filtres : responsable, corps, session, masquer les terminées, inclure les archivées.
+Les modèles et les blocs sans date n'apparaissent pas.
