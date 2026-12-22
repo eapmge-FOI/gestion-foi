@@ -27,3 +27,23 @@ les erreurs, pas une sécurité. La vraie protection est la liste de comptes Goo
 
 Tant qu'aucun admin n'est défini, tout est ouvert. Ouvrir ⚙️ → **Personnes**, saisir les initiales de l'équipe,
 donner le rôle Admin à au moins une personne, enregistrer.
+
+## Données (schéma v2)
+
+Les données ne sont plus dans un seul document : chaque formation, module et bloc est un document Firestore
+(les tâches restent dans leur bloc), les réglages sont dans `meta/config` et le journal dans `history`.
+
+- **Pas de limite de taille globale** (Firestore limite un document à 1 Mo ; ici c'était l'ensemble des données).
+- **Plusieurs personnes en même temps** : chaque modification n'écrit que les éléments touchés. Deux personnes qui modifient
+  deux tâches différentes d'un même bloc ne s'écrasent plus (fusion par tâche). Si elles modifient la *même* tâche
+  en même temps, la dernière enregistrée gagne. Un élément supprimé par quelqu'un d'autre n'est pas recréé.
+- **Historique** (⚙️ → Historique) : qui a modifié quoi et quand, avec les anciennes et nouvelles valeurs
+  (statut, responsable, titre, dates…). Les imports et suppressions en masse sont résumés en une ligne.
+  L'auteur est la personne identifiée par « Qui es-tu ? » (vide tant qu'aucun admin n'est défini).
+  Le journal n'est jamais purgé automatiquement.
+- **Migration** : à la première ouverture après la mise à jour, l'application éclate l'ancien document `data/appState`
+  vers les nouvelles collections. Cet ancien document **n'est pas modifié ni supprimé** : il reste comme sauvegarde
+  d'avant migration. Après la migration, tout le monde doit recharger la page : une ancienne version encore ouverte
+  continuerait d'écrire dans l'ancien document, et ces modifications ne seraient pas reprises.
+- **Règles Firestore** : la règle `match /{document=**}` du modèle ci-dessus couvre déjà les nouvelles collections.
+  Rien à changer.

@@ -183,6 +183,9 @@
     #accessView{height:calc(100vh - 40px);display:flex;align-items:center;justify-content:center;}
     .person-row{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.08);}
     .person-row select,.person-row input{margin:0;padding:6px;}
+    .hist-row{padding:8px 0;border-bottom:1px solid var(--bg3);font-size:.85rem;}
+    .hist-head{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;}
+    .hist-detail{padding-left:14px;color:#cbd5e1;}
   </style>
 </head>
 
@@ -252,6 +255,7 @@
 <button class="btn" style="width:100%; margin-top:8px; background:#0ea5e9"
         onclick="triggerImport('all'); closeSettingsMenu()">📥 Import JSON (Tout)</button>
             <button class="btn" style="width:100%; margin-top:8px; background:#475569" onclick="openPeopleModal(); closeSettingsMenu()">👥 Personnes</button>
+            <button class="btn" style="width:100%; margin-top:8px; background:#475569" onclick="openHistoryModal(); closeSettingsMenu()">🕘 Historique</button>
         <button class="btn" style="width:100%; margin-top:8px; background:#475569"
         onclick="showView('templatesListView'); closeSettingsMenu()">📂 Modèles</button>
 
@@ -483,9 +487,21 @@
   </div>
 </div>
 
+<div id="historyModal" class="modal-overlay hidden">
+  <div class="modal-content" style="max-width:760px">
+    <h3>🕘 Historique des modifications</h3>
+    <input id="historyFilter" placeholder="Filtrer (initiales, nom, texte…)" oninput="renderHistory()">
+    <div id="historyBody" style="max-height:55vh;overflow-y:auto"></div>
+    <button class="btn" style="width:100%; margin-top:10px" onclick="loadHistory()">Actualiser</button>
+    <button class="btn" style="width:100%; margin-top:10px; background:var(--bg3)" onclick="closeModal('historyModal')">Fermer</button>
+  </div>
+</div>
+
+<div id="syncBar" class="hidden" style="position:fixed;bottom:12px;left:50%;transform:translateX(-50%);background:#7f1d1d;color:#fff;padding:10px 16px;border-radius:10px;z-index:500;display:flex;gap:12px;align-items:center;max-width:90vw"></div>
+
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-  import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+  import { getFirestore, doc, collection, setDoc, getDoc, getDocs, addDoc, onSnapshot, writeBatch, runTransaction, query, orderBy, limit } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
   import { getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
 
   const firebaseConfig = {
@@ -711,8 +727,6 @@ function stamp(task, who) { if (who?.initials) { task.by = who.initials; task.at
   }
 
   // ------------------ AUTH ------------------
-  let unsubData = null;
-
   window.handleLogin = () => {
     signInWithPopup(auth, provider).catch(e => {
       document.getElementById("loginError").textContent = e.message;
@@ -731,7 +745,7 @@ function stamp(task, who) { if (who?.initials) { task.by = who.initials; task.at
   }
 
   onAuthStateChanged(auth, (u) => {
-    if (unsubData) { try { unsubData(); } catch {} unsubData = null; }
+    resetSync();
     state.formations = []; state.modules = []; state.blocs = [];
     if (!u) { showOnly("login"); return; }
     document.getElementById("loginError").textContent = "";
@@ -739,35 +753,324 @@ function stamp(task, who) { if (who?.initials) { task.by = who.initials; task.at
     startSync();
   });
 
-  // ------------------ FIRESTORE SYNC ------------------
-  function startSync() {
-    unsubData = onSnapshot(doc(db, "data", "appState"), (s) => {
-      if (s.exists()) {
-        const d = s.data() || {};
-        state.formations = d.formations || [];
-        state.modules = d.modules || [];
-        state.blocs = d.blocs || [];
-        state.settings = d.settings || state.settings || { responsibles: [] };
-        refreshUI();
-      } else {
-        setDoc(doc(db, "data", "appState"), { formations: [], modules: [], blocs: [], settings: state.settings });
+  // ------------------ FIRESTORE SYNC (données éclatées, schéma v2) ------------------
+  // Une collection par type : formations, modules, blocs (les tâches restent dans leur bloc).
+  // meta/config : réglages (personnes, responsables). history : journal des modifications.
+  // L'ancien document data/appState n'est plus écrit : il sert de sauvegarde après la migration.
+  const COLS = ["formations", "modules", "blocs"];
+  const META_REF = doc(db, "meta", "config");
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  const stable = (o) => JSON.stringify(o, (k, v) => (v && typeof v === "object" && !Array.isArray(v))
+    ? Object.keys(v).sort().reduce((a, key) => (a[key] = v[key], a), {}) : v);
+  const TRANSIENT_TASK_KEYS = ["remarqueDraft", "remarqueDirty"]; // état d'écran, jamais enregistré
+  function persisted(col, e) {
+    const c = clone(e);
+    if (col === "blocs" && Array.isArray(c.tasks)) c.tasks.forEach(t => TRANSIENT_TASK_KEYS.forEach(k => delete t[k]));
+    return c;
+  }
+
+  let syncGen = 0, unsubs = [], syncReady = false;
+  let serverCache = { formations: [], modules: [], blocs: [], settings: null }; // dernier état reçu du serveur
+  let known = { formations: new Map(), modules: new Map(), blocs: new Map(), settings: null }; // serveur + modifications en attente
+  let pending = [];                 // modifications capturées, pas encore confirmées par le serveur
+  let commitChain = Promise.resolve();
+
+  function resetSync() {
+    unsubs.forEach(u => { try { u(); } catch {} });
+    unsubs = []; syncReady = false; pending = [];
+    serverCache = { formations: [], modules: [], blocs: [], settings: null };
+    known = { formations: new Map(), modules: new Map(), blocs: new Map(), settings: null };
+  }
+
+  function showSyncError(text) {
+    const bar = document.getElementById("syncBar");
+    if (!bar) return;
+    bar.textContent = "";
+    const span = document.createElement("span"); span.textContent = text;
+    const btn = document.createElement("button"); btn.textContent = "OK";
+    btn.onclick = () => bar.classList.add("hidden");
+    bar.append(span, btn);
+    bar.classList.remove("hidden");
+  }
+  function handleSyncError(err) {
+    console.error("sync error", err);
+    if (err?.code === "permission-denied") {
+      document.getElementById("accessBody").innerHTML = `<p>Ce compte Google n'est pas autorisé à utiliser l'outil.</p><p class="muted" style="margin-top:8px">Connecte-toi avec le compte prévu pour l'équipe.</p>`;
+      showOnly("access");
+    } else {
+      showSyncError("⚠️ Enregistrement ou chargement impossible (" + (err?.code || err?.message || "erreur") + "). Vérifie la connexion puis recharge la page.");
+    }
+  }
+
+  // Reconstruit l'état affiché : serveur + modifications locales encore en attente + brouillons de remarques en cours de saisie.
+  function rebuildFromServer() {
+    const drafts = new Map();
+    state.blocs.forEach(b => (b.tasks || []).forEach(t => { if (t.remarqueDirty) drafts.set(t.id, t.remarqueDraft); }));
+    const maps = {};
+    COLS.forEach(c => { maps[c] = new Map(serverCache[c].map(e => [e.id, e])); });
+    let settings = serverCache.settings;
+    for (const entry of pending) for (const ch of entry.changes) {
+      if (ch.col === "settings") { settings = ch.after; continue; }
+      if (ch.op === "delete") maps[ch.col].delete(ch.id); else maps[ch.col].set(ch.id, ch.after);
+    }
+    COLS.forEach(c => { state[c] = [...maps[c].values()].map(clone); });
+    state.settings = settings ? clone(settings) : { responsibles: [] };
+    state.blocs.forEach(b => (b.tasks || []).forEach(t => { if (drafts.has(t.id)) { t.remarqueDraft = drafts.get(t.id); t.remarqueDirty = true; } }));
+    COLS.forEach(c => { known[c] = new Map(state[c].map(e => [e.id, persisted(c, e)])); });
+    known.settings = clone(state.settings);
+    refreshUI();
+  }
+
+  async function migrateLegacy() {
+    // Premier démarrage après la mise à jour : on éclate l'ancien document unique. data/appState reste intact (sauvegarde).
+    const old = await getDoc(doc(db, "data", "appState"));
+    const d = old.exists() ? (old.data() || {}) : {};
+    const items = [];
+    COLS.forEach(c => (d[c] || []).forEach(e => { e.id = String(e.id || generateId()); items.push({ col: c, e: persisted(c, e) }); }));
+    for (let i = 0; i < items.length; i += 400) {
+      const batch = writeBatch(db);
+      items.slice(i, i + 400).forEach(({ col, e }) => batch.set(doc(db, col, e.id), e));
+      await batch.commit();
+    }
+    // meta/config en dernier : sa présence signale que la migration est complète (relançable sans risque si elle est interrompue)
+    await setDoc(META_REF, { schema: 2, migratedAt: new Date().toISOString(), settings: d.settings || { responsibles: [] } });
+    if (items.length) {
+      await addDoc(collection(db, "history"), { ms: Date.now(), by: "", kind: "bulk", entity: "bulk", label: "Migration vers le nouveau format de données",
+        path: "", details: COLS.map(c => `${c} : ${items.filter(x => x.col === c).length}`) }).catch(() => {});
+    }
+  }
+
+  async function startSync() {
+    resetSync();
+    const gen = ++syncGen;
+    try {
+      const meta = await getDoc(META_REF);
+      if (gen !== syncGen) return;
+      if (!meta.exists()) await migrateLegacy();
+      if (gen !== syncGen) return;
+    } catch (err) { handleSyncError(err); return; }
+    const got = new Set();
+    const arrive = (name) => { if (gen !== syncGen) return; got.add(name); if (got.size === COLS.length + 1) syncReady = true; if (syncReady) rebuildFromServer(); };
+    unsubs.push(onSnapshot(META_REF, (s) => {
+      serverCache.settings = s.exists() ? (s.data().settings || { responsibles: [] }) : { responsibles: [] };
+      arrive("meta");
+    }, handleSyncError));
+    COLS.forEach(c => unsubs.push(onSnapshot(collection(db, c), (s) => {
+      serverCache[c] = s.docs.map(x => ({ ...x.data(), id: x.id }));
+      arrive(c);
+    }, handleSyncError)));
+  }
+
+  // ---- Détection des modifications (état affiché ↔ dernier état connu) ----
+  function captureChanges() {
+    const changes = [];
+    const next = { formations: new Map(), modules: new Map(), blocs: new Map() };
+    for (const c of COLS) {
+      state[c].forEach(e => next[c].set(e.id, persisted(c, e)));
+      for (const [id, after] of next[c]) {
+        const before = known[c].get(id);
+        if (!before) changes.push({ col: c, id, op: "create", before: null, after });
+        else if (stable(before) !== stable(after)) changes.push({ col: c, id, op: "update", before, after });
       }
-    }, (err) => {
-      console.error("snapshot error", err);
-      if (err?.code === "permission-denied") {
-        document.getElementById("accessBody").innerHTML = `<p>Ce compte Google n'est pas autorisé à utiliser l'outil.</p><p class="muted" style="margin-top:8px">Connecte-toi avec le compte prévu pour l'équipe.</p>`;
-        showOnly("access");
+      for (const [id, before] of known[c]) if (!next[c].has(id)) changes.push({ col: c, id, op: "delete", before, after: null });
+    }
+    const settingsNow = clone(state.settings || { responsibles: [] });
+    if (stable(known.settings) !== stable(settingsNow)) changes.push({ col: "settings", id: "config", op: "update", before: known.settings, after: settingsNow });
+    const prev = known;
+    known = { ...next, settings: settingsNow };
+    return { changes, prev };
+  }
+
+  // ---- Description lisible des modifications (journal) ----
+  const FIELD_LABELS = { name: "nom", date: "date", start: "début", end: "fin", type: "type", resp: "responsable", r1: "resp. 1", r2: "resp. 2",
+    status: "statut", title: "titre", desc: "instruction", remarque: "remarque", sVal: "début (valeur)", sUnit: "début (unité)", eVal: "fin (valeur)",
+    eUnit: "fin (unité)", isTemplate: "modèle" };
+  const DIFF_IGNORED = new Set(["id", "moduleId", "formationId", "by", "at", "tasks", "remarqueDraft", "remarqueDirty"]);
+  const STATUS_LBL = { "": "Pas commencé", progress: "En cours", done: "Terminé" };
+  function shortVal(v, k) {
+    if (k === "status") return STATUS_LBL[v] ?? String(v);
+    const s = String(v ?? "");
+    return s ? (s.length > 60 ? s.slice(0, 57) + "…" : s) : "∅";
+  }
+  function fieldDiffs(a, b) {
+    const out = [];
+    for (const k of new Set([...Object.keys(a || {}), ...Object.keys(b || {})])) {
+      if (DIFF_IGNORED.has(k)) continue;
+      if (stable(a?.[k]) !== stable(b?.[k])) out.push(`${FIELD_LABELS[k] || k} : ${shortVal(a?.[k], k)} → ${shortVal(b?.[k], k)}`);
+    }
+    return out;
+  }
+  function describeChanges(changes, prev, who) {
+    const ent = (col, id) => state[col].find(x => x.id === id) || prev[col].get(id) || null;
+    const E = (kind, entity, label, path, details = []) => ({ ms: Date.now(), by: who || "", kind, entity, label: label || "(sans nom)", path: path || "", details: details.slice(0, 8) });
+    const data = changes.filter(c => c.col !== "settings");
+    if (data.length > 15) {
+      const det = COLS.map(c => {
+        const n = k => data.filter(x => x.col === c && x.op === k).length;
+        return `${c} : ${n("create")} créé(s), ${n("update")} modifié(s), ${n("delete")} supprimé(s)`;
+      });
+      data.filter(x => x.col === "formations" && x.op !== "update").forEach(x => det.push(`${x.op === "create" ? "Formation créée" : "Formation supprimée"} : ${(x.after || x.before).name || "?"}`));
+      return [E("bulk", "bulk", "Modification en masse (import, déploiement ou suppression)", "", det)];
+    }
+    const out = [];
+    const pathOf = (col, e) => {
+      if (col === "modules") return ent("formations", e.formationId)?.name || "?";
+      if (col === "blocs") { const m = ent("modules", e.moduleId); return `${ent("formations", m?.formationId)?.name || "?"} › ${m?.name || "?"}`; }
+      return "";
+    };
+    const KIND = { create: "create", update: "update", delete: "delete" };
+    const ENT = { formations: "formation", modules: "module", blocs: "bloc" };
+    for (const ch of data) {
+      const e = ch.after || ch.before;
+      const path = pathOf(ch.col, e);
+      if (ch.op === "create" || ch.op === "delete") {
+        const det = ch.col === "blocs" ? [`${(e.tasks || []).length} tâche(s)`] : [];
+        out.push(E(KIND[ch.op], ENT[ch.col], e.name, path, det));
+        continue;
       }
+      const diffs = fieldDiffs(ch.before, ch.after);
+      if (diffs.length) out.push(E("update", ENT[ch.col], ch.after.name, path, diffs));
+      if (ch.col === "blocs") {
+        const bT = new Map((ch.before.tasks || []).map(t => [t.id, t]));
+        const aT = new Map((ch.after.tasks || []).map(t => [t.id, t]));
+        const tpath = `${path} › ${ch.after.name || "?"}`;
+        for (const [id, t] of aT) {
+          if (!bT.has(id)) out.push(E("create", "task", t.title, tpath));
+          else { const d = fieldDiffs(bT.get(id), t); if (d.length) out.push(E("update", "task", t.title, tpath, d)); }
+        }
+        for (const [id, t] of bT) if (!aT.has(id)) out.push(E("delete", "task", t.title, tpath));
+      }
+    }
+    const s = changes.find(c => c.col === "settings");
+    if (s) {
+      const pa = new Map((s.before?.people || []).map(p => [p.initials, p.role]));
+      const pb = new Map((s.after?.people || []).map(p => [p.initials, p.role]));
+      const det = [];
+      for (const [i, r] of pb) { if (!pa.has(i)) det.push(`+ ${i} (${ROLE_LABELS[r] || r})`); else if (pa.get(i) !== r) det.push(`${i} : ${ROLE_LABELS[pa.get(i)] || pa.get(i)} → ${ROLE_LABELS[r] || r}`); }
+      for (const i of pa.keys()) if (!pb.has(i)) det.push(`− ${i}`);
+      if (det.length || stable(s.before?.people) !== stable(s.after?.people)) out.push(E("update", "settings", "Personnes et rôles", "", det));
+    }
+    return out;
+  }
+
+  // ---- Écriture : fusion par champ (et par tâche dans un bloc) pour ne pas écraser le travail des autres ----
+  function mergeEntity(col, before, after, cur) {
+    const out = clone(cur);
+    for (const k of new Set([...Object.keys(before || {}), ...Object.keys(after)])) {
+      if (k === "tasks" && col === "blocs") continue;
+      if (stable(before?.[k]) !== stable(after[k])) { if (k in after) out[k] = after[k]; else delete out[k]; }
+    }
+    if (col === "blocs") {
+      const bT = new Map((before?.tasks || []).map(t => [t.id, t]));
+      let tasks = clone(cur.tasks || []).filter(t => !(bT.has(t.id) && !(after.tasks || []).some(x => x.id === t.id)));
+      const idx = new Map(tasks.map((t, i) => [t.id, i]));
+      for (const t of (after.tasks || [])) {
+        const b = bT.get(t.id);
+        if (b && stable(b) === stable(t)) continue;      // pas touchée chez nous : on garde la version du serveur
+        if (idx.has(t.id)) tasks[idx.get(t.id)] = t; else { idx.set(t.id, tasks.length); tasks.push(t); }
+      }
+      out.tasks = tasks;
+    }
+    return out;
+  }
+
+  async function applyChanges(changes) {
+    const done = [];
+    const simple = changes.filter(c => c.col !== "settings" && c.op !== "update");
+    const updates = changes.filter(c => c.col !== "settings" && c.op === "update");
+    const settingsCh = changes.find(c => c.col === "settings");
+    for (let i = 0; i < simple.length; i += 400) {
+      const batch = writeBatch(db);
+      simple.slice(i, i + 400).forEach(c => { const ref = doc(db, c.col, c.id); if (c.op === "delete") batch.delete(ref); else batch.set(ref, c.after); });
+      await batch.commit();
+    }
+    simple.forEach(c => done.push({ col: c.col, id: c.id, doc: c.op === "delete" ? null : c.after }));
+    for (let i = 0; i < updates.length; i += 200) {
+      const part = updates.slice(i, i + 200);
+      let out = [];
+      await runTransaction(db, async (tx) => {
+        const snaps = await Promise.all(part.map(c => tx.get(doc(db, c.col, c.id))));
+        out = [];
+        part.forEach((c, k) => {
+          const cur = snaps[k].exists() ? snaps[k].data() : null;
+          if (!cur) { out.push({ col: c.col, id: c.id, doc: null }); return; } // supprimé entre-temps par quelqu'un d'autre : on ne le recrée pas
+          const m = mergeEntity(c.col, c.before, c.after, { ...cur, id: c.id });
+          tx.set(doc(db, c.col, c.id), m);
+          out.push({ col: c.col, id: c.id, doc: m });
+        });
+      });
+      done.push(...out);
+    }
+    if (settingsCh) {
+      await setDoc(META_REF, { schema: 2, settings: settingsCh.after }, { merge: true });
+      done.push({ col: "settings", doc: settingsCh.after });
+    }
+    return done;
+  }
+
+  async function writeHistory(entries) {
+    for (let i = 0; i < entries.length; i += 400) {
+      const batch = writeBatch(db);
+      entries.slice(i, i + 400).forEach(e => batch.set(doc(collection(db, "history")), e));
+      await batch.commit();
+    }
+  }
+
+  // Appelée après chaque modification de `state` : détecte ce qui a changé et l'enregistre (sérialisé, un envoi à la fois).
+  function push() {
+    if (!syncReady) return Promise.resolve();
+    const who = currentPerson()?.initials || "";
+    const { changes, prev } = captureChanges();
+    if (!changes.length) return Promise.resolve();
+    const entry = { changes, history: describeChanges(changes, prev, who) };
+    pending.push(entry);
+    const run = async () => {
+      const done = await applyChanges(entry.changes);
+      done.forEach(d => {
+        if (d.col === "settings") { serverCache.settings = d.doc; return; }
+        serverCache[d.col] = serverCache[d.col].filter(e => e.id !== d.id);
+        if (d.doc) serverCache[d.col].push({ ...d.doc, id: d.id });
+      });
+      pending = pending.filter(x => x !== entry);
+      if (syncReady) rebuildFromServer();
+      if (entry.history.length) writeHistory(entry.history).catch(e => console.warn("historique non enregistré", e));
+    };
+    const p = commitChain.then(run);
+    commitChain = p.catch(() => {});
+    return p.catch(err => {
+      pending = pending.filter(x => x !== entry);
+      handleSyncError(err);
+      if (syncReady) rebuildFromServer();   // on revient à l'état réel du serveur
     });
   }
-  async function push() {
-    await setDoc(doc(db, "data", "appState"), {
-      formations: state.formations,
-      modules: state.modules,
-      blocs: state.blocs,
-      settings: state.settings,
-    });
+
+  // ------------------ HISTORIQUE (consultation) ------------------
+  let historyRows = [];
+  const KIND_ICON = { create: "➕", update: "✏️", delete: "🗑️", bulk: "📦" };
+  function renderHistory() {
+    const q = (document.getElementById("historyFilter")?.value || "").trim().toLowerCase();
+    const body = document.getElementById("historyBody");
+    const rows = historyRows.filter(r => !q || [r.by, r.label, r.path, ...(r.details || [])].join(" ").toLowerCase().includes(q));
+    if (!rows.length) { body.innerHTML = `<p class="muted">Aucune entrée.</p>`; return; }
+    body.innerHTML = rows.map(r => `
+      <div class="hist-row">
+        <div class="hist-head"><span>${KIND_ICON[r.kind] || "•"} <b>${escapeHtml(r.label)}</b> <span class="muted">(${escapeHtml(r.entity)})</span></span>
+          <span class="muted">${escapeHtml(fmtStamp(new Date(r.ms).toISOString()))} · ${escapeHtml(r.by || "—")}</span></div>
+        ${r.path ? `<div class="muted">${escapeHtml(r.path)}</div>` : ""}
+        ${(r.details || []).map(d => `<div class="hist-detail">${escapeHtml(d)}</div>`).join("")}
+      </div>`).join("");
   }
+  window.loadHistory = async () => {
+    const body = document.getElementById("historyBody");
+    body.innerHTML = `<p class="muted">Chargement…</p>`;
+    try {
+      const snap = await getDocs(query(collection(db, "history"), orderBy("ms", "desc"), limit(300)));
+      historyRows = snap.docs.map(x => x.data());
+      renderHistory();
+    } catch (e) { console.error(e); body.innerHTML = `<p class="muted">Impossible de charger l'historique.</p>`; }
+  };
+  window.openHistoryModal = () => { openModal("historyModal"); window.loadHistory(); };
+  window.renderHistory = renderHistory;
 
   // ------------------ RESPONSIBLES ------------------
   function normalizeRespList(input) {
