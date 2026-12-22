@@ -54,3 +54,12 @@ Bouton 📅 de l'écran principal. Vue année (12 mois) ou vue mois. Deux types 
 et l'échéance d'une tâche (pastille, couleur = état, comme dans le reste de l'outil). Clic sur un jour : détail en dessous ;
 clic sur une tâche : navigation vers son bloc. Filtres : responsable, corps, session, masquer les terminées, inclure les archivées.
 Les modèles et les blocs sans date n'apparaissent pas.
+
+## Commentaires
+
+Chaque tâche a un fil de commentaires (dans le détail de la tâche) : auteur (initiales de « Qui es-tu ? »), date, texte.
+Les commentaires s'ajoutent, ils ne se modifient pas. Seul l'auteur ou un admin peut en supprimer un (les comptes étant
+partagés, « l'auteur » repose sur les initiales choisies : c'est une aide, pas une sécurité). Ajouts et suppressions sont dans
+l'historique. Deux personnes qui commentent la même tâche en même temps ne s'écrasent pas.
+Le champ « Remarques / Suivi » reste en place : c'est l'état actuel de la tâche, le fil sert à la discussion datée.
+Dupliquer un bloc ou un module, ou déployer un modèle, ne recopie pas les commentaires.
