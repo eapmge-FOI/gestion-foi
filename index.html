@@ -186,6 +186,31 @@
     .hist-row{padding:8px 0;border-bottom:1px solid var(--bg3);font-size:.85rem;}
     .hist-head{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;}
     .hist-detail{padding-left:14px;color:#cbd5e1;}
+    .cal-toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px;}
+    .cal-toolbar select{width:auto;margin:0;padding:7px;}
+    .cal-toolbar input[type=checkbox]{width:auto;margin:0 4px 0 0;}
+    .cal-toolbar label{font-size:.8rem;display:flex;align-items:center;}
+    .cal-year{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px;}
+    .cal-month{background:var(--bg2);border:1px solid var(--bg3);border-radius:10px;padding:10px;}
+    .cal-mtitle{font-weight:bold;text-transform:capitalize;margin-bottom:6px;}
+    .cal-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px;}
+    .cal-dow{text-align:center;font-size:.7rem;opacity:.6;padding:2px 0;}
+    .cal-cell{position:relative;min-height:34px;border-radius:6px;padding:2px 4px;cursor:pointer;font-size:.78rem;background:rgba(255,255,255,.03);}
+    .cal-cell.empty{background:none;cursor:default;}
+    .cal-cell.wk{opacity:.7;}
+    .cal-cell.has{background:rgba(56,189,248,.10);}
+    .cal-cell.today{outline:2px solid var(--primary);}
+    .cal-cell.sel{background:rgba(56,189,248,.35);}
+    .cal-cell:not(.empty):hover{background:rgba(255,255,255,.12);}
+    .cal-marks{display:flex;gap:3px;position:absolute;left:4px;bottom:3px;}
+    .cal-dot{width:8px;height:8px;border-radius:50%;display:inline-block;}
+    .cal-bloc{width:8px;height:8px;border-radius:2px;display:inline-block;background:var(--primary);}
+    .cal-month.big .cal-cell{min-height:104px;}
+    .cal-item{font-size:.7rem;border-left:4px solid var(--bg3);padding:1px 4px;margin-top:2px;background:rgba(0,0,0,.25);border-radius:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+    .cal-item-bloc{border-left-color:var(--primary);}
+    .cal-more{font-size:.7rem;opacity:.7;margin-top:2px;}
+    .cal-detail{background:var(--bg2);border:1px solid var(--bg3);border-radius:8px;padding:10px;margin-bottom:8px;cursor:pointer;}
+    .cal-detail:hover{border-color:var(--primary);}
   </style>
 </head>
 
@@ -237,6 +262,7 @@
     <header>
       <h1>📚 Sessions Actives <button id="roleBadge" class="btn-mini" style="margin-left:10px;" onclick="changeWho()" title="Changer de personne">👤 Non identifié</button></h1>
       <div style="display:flex; gap:10px; align-items:center">
+        <button class="btn-icon" id="calendarBtn" title="Calendrier" onclick="openCalendar()">📅</button>
         <div style="position:relative;">
           <button class="btn-icon" id="settingsBtn" title="Réglages" onclick="toggleSettingsMenu(event)">⚙️</button>
           <div id="settingsMenu" class="hidden" style="
@@ -303,6 +329,27 @@
 
     <div id="globalTasksList" class="hidden"></div>
     <div class="grid" id="activeGrid"></div>
+  </div>
+
+  <div id="calendarView" class="hidden">
+    <header><button class="btn" onclick="showView('formationsView')">← Retour</button><h1>📅 Calendrier</h1><div></div></header>
+    <div class="cal-toolbar">
+      <button class="btn" onclick="calNav(-1)">◀</button>
+      <b id="calTitle" style="min-width:110px;text-align:center;text-transform:capitalize"></b>
+      <button class="btn" onclick="calNav(1)">▶</button>
+      <button class="btn" style="background:var(--bg3)" onclick="calToday()">Aujourd'hui</button>
+      <button class="btn" id="calModeBtn" style="background:var(--bg3)" onclick="calToggleMode()">Vue mois</button>
+      <select id="calResp" onchange="calRender()" title="Responsable"></select>
+      <select id="calType" onchange="calRender()" title="Corps">
+        <option value="all">Tous les corps</option><option value="apm">APM</option><option value="polcant">PolCant</option><option value="asp">ASP</option>
+      </select>
+      <select id="calSession" onchange="calRender()" title="Session"></select>
+      <label><input type="checkbox" id="calHideDone" onchange="calRender()">Masquer terminées</label>
+      <label><input type="checkbox" id="calArchived" onchange="calRender()">Inclure archivées</label>
+    </div>
+    <div class="muted" style="font-size:.8rem;margin-bottom:10px">▪ date d'un bloc · ● échéance d'une tâche (couleur = état)</div>
+    <div id="calBody"></div>
+    <div id="calDay"></div>
   </div>
 
   <div id="archivesView" class="hidden">
@@ -1694,6 +1741,117 @@ rows.push({
 `).join("") : `<div style="text-align:center; padding:30px; opacity:0.5">Aucune tâche pour ces filtres</div>`;
   };
 
+  // ------------------ CALENDRIER ------------------
+  // Vue annuelle (12 mois) ou mensuelle : blocs (date du bloc) et échéances des tâches, avec filtres.
+  const cal = { year: new Date().getFullYear(), month: null, day: null };
+  const MONTHS_FR = ["janvier","février","mars","avril","mai","juin","juillet","août","septembre","octobre","novembre","décembre"];
+  const DOW_FR = ["L","M","M","J","V","S","D"];
+
+  function calFillFilters() {
+    const r = document.getElementById("calResp"), s = document.getElementById("calSession");
+    if (!r || !s) return;
+    const rv = r.value || "all", sv = s.value || "all";
+    r.innerHTML = `<option value="all">Tous</option>` + respList().map(x => `<option value="${escapeHtml(x)}">${escapeHtml(x)}</option>`).join("");
+    const sessions = state.formations.filter(f => !f.isTemplate).sort((a, b) => (a.name || "").localeCompare(b.name || "", "fr"));
+    s.innerHTML = `<option value="all">Toutes</option>` + sessions.map(f => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.name || "—")}</option>`).join("");
+    r.value = [...r.options].some(o => o.value === rv) ? rv : "all";
+    s.value = [...s.options].some(o => o.value === sv) ? sv : "all";
+  }
+  function calCollect() {
+    const g = id => document.getElementById(id);
+    const f = { resp: g("calResp")?.value || "all", typ: g("calType")?.value || "all", session: g("calSession")?.value || "all",
+                hideDone: !!g("calHideDone")?.checked, archived: !!g("calArchived")?.checked };
+    const days = new Map();
+    const put = (iso, kind, item) => { if (!days.has(iso)) days.set(iso, { blocs: [], tasks: [] }); days.get(iso)[kind].push(item); };
+    state.blocs.forEach(b => {
+      const ctx = getBlocContext(b);
+      if (!ctx.formation || !ctx.module || ctx.formation.isTemplate) return;
+      if (isArchived(ctx.formation) && !f.archived) return;
+      if (f.typ !== "all" && ctx.formation.type !== f.typ) return;
+      if (f.session !== "all" && ctx.formation.id !== f.session) return;
+      if (!parseISOToLocalDate(b.date)) return;
+      const base = { formationId: ctx.formation.id, moduleId: ctx.module.id, blocId: b.id,
+                     formation: ctx.formation.name || "—", module: ctx.module.name || "—", bloc: b.name || "—" };
+      if (f.resp === "all" || b.r1 === f.resp || b.r2 === f.resp) put(b.date, "blocs", { ...base, r1: b.r1 || "", r2: b.r2 || "" });
+      (b.tasks || []).forEach(t => {
+        if (f.resp !== "all" && (t.resp || "") !== f.resp) return;
+        const info = getTaskStatusInfo(t, b.date);
+        if (f.hideDone && info.id === "done") return;
+        const end = getCalcDate(b.date, t.eVal, t.eUnit);
+        if (!end) return;
+        put(formatISO(end), "tasks", { ...base, taskId: t.id, title: t.title || "Sans titre", resp: t.resp || "?", status: info.id, color: info.color, label: statusLabel(info.id), rank: info.rank });
+      });
+    });
+    days.forEach(d => d.tasks.sort((a, b) => a.rank - b.rank));
+    return days;
+  }
+  function calMonthHtml(y, m, days, big) {
+    const todayISO = formatISO(todayLocal());
+    const lead = (new Date(y, m, 1).getDay() + 6) % 7;
+    const n = new Date(y, m + 1, 0).getDate();
+    let cells = "";
+    for (let i = 0; i < lead; i++) cells += `<div class="cal-cell empty"></div>`;
+    for (let d = 1; d <= n; d++) {
+      const iso = formatISO(new Date(y, m, d));
+      const dow = (lead + d - 1) % 7;
+      const it = days.get(iso);
+      const cls = ["cal-cell", dow >= 5 ? "wk" : "", iso === todayISO ? "today" : "", iso === cal.day ? "sel" : "", it ? "has" : ""].join(" ");
+      let inner = `<span class="cal-num">${d}</span>`;
+      if (it && !big) {
+        const colors = [...new Map(it.tasks.map(t => [t.status, t.color])).values()].slice(0, 3);
+        inner += `<span class="cal-marks">${it.blocs.length ? `<i class="cal-bloc"></i>` : ""}${colors.map(c => `<i class="cal-dot" style="background:${c}"></i>`).join("")}</span>`;
+      } else if (it && big) {
+        const rows = [...it.blocs.map(b => `<div class="cal-item cal-item-bloc" title="${escapeHtml(b.formation + " › " + b.module)}">▪ ${escapeHtml(b.bloc)}</div>`),
+                      ...it.tasks.map(t => `<div class="cal-item" style="border-left-color:${t.color}" title="${escapeHtml(t.label + " · " + t.resp)}">${escapeHtml(t.title)}</div>`)];
+        inner += rows.slice(0, 3).join("") + (rows.length > 3 ? `<div class="cal-more">+${rows.length - 3}</div>` : "");
+      }
+      const tip = it ? ` title="${it.blocs.length} bloc(s), ${it.tasks.length} échéance(s)"` : "";
+      cells += `<div class="${cls}"${tip} onclick="calPick('${iso}')">${inner}</div>`;
+    }
+    return `<div class="cal-month ${big ? "big" : ""}">
+      <div class="cal-mtitle" ${big ? "" : `onclick="calOpenMonth(${m})" style="cursor:pointer" title="Ouvrir ce mois"`}>${MONTHS_FR[m]} ${y}</div>
+      <div class="cal-grid">${DOW_FR.map(x => `<div class="cal-dow">${x}</div>`).join("")}${cells}</div></div>`;
+  }
+  function calDayHtml(days) {
+    if (!cal.day) return `<p class="muted" style="margin-top:14px">Clique sur un jour pour voir le détail.</p>`;
+    const it = days.get(cal.day) || { blocs: [], tasks: [] };
+    const head = `<h3 style="margin:14px 0 8px">${escapeHtml(isoToEU(cal.day))}</h3>`;
+    if (!it.blocs.length && !it.tasks.length) return head + `<p class="muted">Rien ce jour-là.</p>`;
+    const blocs = it.blocs.map(b => `
+      <div class="cal-detail" onclick="calGoBloc('${escId(b.formationId)}','${escId(b.moduleId)}','${escId(b.blocId)}')">
+        <b>▪ Bloc : ${escapeHtml(b.bloc)}</b> <span class="muted">${escapeHtml(b.formation)} › ${escapeHtml(b.module)}</span>
+        <div class="muted">Resp : ${escapeHtml([b.r1, b.r2].filter(Boolean).join(", ") || "—")}</div></div>`).join("");
+    const tasks = it.tasks.map(t => `
+      <div class="cal-detail" style="border-left:5px solid ${t.color}" onclick="openJumpModal('${escId(t.formationId)}','${escId(t.moduleId)}','${escId(t.blocId)}','${escId(t.taskId)}')">
+        <b>${escapeHtml(t.title)}</b> <span class="pill">${escapeHtml(t.label)}</span>
+        <div class="muted">Resp : ${escapeHtml(t.resp)} · ${escapeHtml(t.formation)} › ${escapeHtml(t.module)} › ${escapeHtml(t.bloc)}</div></div>`).join("");
+    return head + blocs + tasks;
+  }
+  window.calRender = () => {
+    const body = document.getElementById("calBody");
+    if (!body) return;
+    calFillFilters();
+    const days = calCollect();
+    const monthMode = cal.month !== null;
+    document.getElementById("calTitle").textContent = monthMode ? `${MONTHS_FR[cal.month]} ${cal.year}` : String(cal.year);
+    document.getElementById("calModeBtn").textContent = monthMode ? "Vue année" : "Vue mois";
+    body.innerHTML = monthMode
+      ? calMonthHtml(cal.year, cal.month, days, true)
+      : `<div class="cal-year">${MONTHS_FR.map((_, m) => calMonthHtml(cal.year, m, days, false)).join("")}</div>`;
+    document.getElementById("calDay").innerHTML = calDayHtml(days);
+  };
+  window.calNav = (dir) => {
+    if (cal.month === null) cal.year += dir;
+    else { cal.month += dir; if (cal.month < 0) { cal.month = 11; cal.year--; } else if (cal.month > 11) { cal.month = 0; cal.year++; } }
+    calRender();
+  };
+  window.calToday = () => { const t = todayLocal(); cal.year = t.getFullYear(); cal.month = cal.month === null ? null : t.getMonth(); cal.day = formatISO(t); calRender(); };
+  window.calToggleMode = () => { cal.month = cal.month === null ? (cal.day ? Number(cal.day.slice(5, 7)) - 1 : new Date().getMonth()) : null; calRender(); };
+  window.calOpenMonth = (m) => { cal.month = m; calRender(); };
+  window.calPick = (iso) => { cal.day = iso; calRender(); };
+  window.calGoBloc = (fid, mid, bid) => { enterFormation(fid); enterModule(mid); enterBloc(bid); };
+  window.openCalendar = () => showView("calendarView");
+
   // ------------------ MODALS & NAV ------------------
   window.openModal = (id) => document.getElementById(id).classList.remove("hidden");
   window.closeModal = (id) => document.getElementById(id).classList.add("hidden");
@@ -2495,6 +2653,7 @@ renderWhoBadge();
       updateGlobalFilterList();
       renderGlobalOrSessions();
     }
+    if (state.currentView === "calendarView") calRender();
     if (state.currentView === "archivesView") renderMainGrid("archivesGrid", state.formations.filter(f => !f.isTemplate && isArchived(f)), true);
     if (state.currentView === "templatesListView") renderMainGrid("templateGrid", state.formations.filter(f => f.isTemplate), false);
     if (state.currentView === "modulesView") renderModules();
